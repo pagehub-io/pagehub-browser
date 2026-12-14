@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 
 import pytest
 
@@ -479,12 +478,13 @@ def test_delete_during_in_flight_action_409(client):
         app_settings.lock_acquire_timeout_ms = original
 
 
-def test_idle_clock_bumped_on_not_found_404(client):
+def test_idle_clock_bumped_on_not_found_404(client, monkeypatch):
     sid = _create(client)
     mgr = client.app.state.manager
     rec = mgr.get(sid)
     before = rec.last_used_monotonic
-    time.sleep(0.01)
+    # Advance the injected clock even on systems with coarse timers.
+    monkeypatch.setattr(mgr, "_clock", lambda: before + 1.0)
     _engine_session(client, sid).raise_on["click"] = ElementNotFound("role=button")
     r = client.post(f"/v1/sessions/{sid}/click", json={"locator": {"strategy": "role", "value": "button"}})
     assert r.status_code == 404
@@ -492,7 +492,7 @@ def test_idle_clock_bumped_on_not_found_404(client):
     assert after > before
     # status probe does NOT bump
     probe_before = mgr.get(sid).last_used_monotonic
-    time.sleep(0.01)
+    monkeypatch.setattr(mgr, "_clock", lambda: probe_before + 1.0)
     client.get(f"/v1/sessions/{sid}")
     assert mgr.get(sid).last_used_monotonic == probe_before
 

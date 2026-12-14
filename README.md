@@ -1,34 +1,53 @@
 # pagehub-browser
 
-Multi-session **HTTP-over-headless-browser** service. Each browser action (navigate,
-locate an element, click, read text/DOM, screenshot, …) is one ordinary HTTP request
-step, scoped to an **isolated session**. Built so `pagehub-evals` can grade pure-frontend
-web apps the same way it grades APIs: a collection step is a browser action; `session_id`
-is captured from `POST /v1/sessions` and substituted into every following step.
+Control isolated Chromium sessions over HTTP. A test can open a page, click a
+button by role and name, then check the resulting text or take a screenshot.
+[pagehub-evals](https://github.com/pagehub-io/pagehub-evals) can run the same
+sequence by capturing the session ID and reusing it in later requests.
 
-Element targeting uses a **structured `Locator` object** (`getByRole` / `getByText` /
-`getByLabel` / …) — `css`/`xpath` is the supported escape hatch, never the headline.
-Resilient locators are the whole point; CSS-string-everywhere is why E2E suites rot.
+The service uses FastAPI, Pydantic and Playwright. Sessions live in memory.
+No database or PageHub account is required.
 
-Stack: FastAPI + Pydantic, no DB. Engine is pluggable (`api/engine/base.py`); the only
-shipped engine is Playwright/Chromium. Runs on Modal in production, docker-compose locally.
+## Quick start
 
-## Quick start (local)
-
-```bash
-cp .env.example .env
-make up                       # docker-compose, port :4010
-curl localhost:4010/health
-```
-
-Or without Docker:
+Use Python 3.11 or newer in an activated virtual environment. Run these
+commands from the repository root. On Linux, install the browser's system
+dependencies with `python -m playwright install --with-deps chromium` if needed.
 
 ```bash
-make install                  # pip install -e ".[dev]" + playwright install chromium
-uvicorn api.main:app --port 4010
+python -m pip install -e ".[dev]"
+python -m playwright install chromium
+python -m pytest tests/test_browser_integration.py::test_full_flow_real_browser
 ```
 
-OpenAPI docs at `http://localhost:4010/docs` and `/redoc`.
+The test starts its own local page and exercises Chromium. To explore the
+[interactive API](http://127.0.0.1:4010/docs), start the service separately.
+
+```bash
+python -m uvicorn api.main:app --host 127.0.0.1 --port 4010
+```
+
+In a second terminal, try a session with curl. Replace SESSION_ID with the
+`session_id` returned by the first call.
+
+```bash
+curl -i -H "Content-Type: application/json" -d "{}" http://127.0.0.1:4010/v1/sessions
+curl -i http://127.0.0.1:4010/v1/sessions/SESSION_ID
+curl -i -X DELETE http://127.0.0.1:4010/v1/sessions/SESSION_ID
+```
+
+### Docker Compose
+
+**Keep this service on a trusted network.** Session routes are unauthenticated.
+The supplied Compose file publishes port 4010 on all interfaces by default.
+For local use, change the port mapping to `127.0.0.1:4010:4010` before starting.
+Copy `.env.example` to `.env` if you have no local configuration yet.
+
+```bash
+docker compose up --build -d
+curl http://127.0.0.1:4010/health
+docker compose down
+```
 
 To drive a **local target frontend** from the eval loop, point `navigate` at
 `http://host.docker.internal:<port>/` (the compose file maps that to the host gateway).
@@ -48,7 +67,7 @@ is a Pydantic model.
 | `POST /v1/sessions` | `headless`, `viewport_width`, `viewport_height`, `user_agent`, `idle_timeout_seconds` (all optional; idle clamped to `[30, 900]`) | `201` `{session_id, created_at, last_used_at, idle_timeout_seconds, headless, viewport, current_url, evicted_session_id}` — `current_url` is always present, `null` until the first `navigate`; `evicted_session_id` is non-null iff the LRU-evict-oldest-idle path ran (cap was hit and an idle session was reclaimed to make room) |
 | `GET /v1/sessions` | — | `{count, sessions: [...]}` (live only; does not bump the idle clock) |
 | `GET /v1/sessions/{id}` | — | `SessionResponse` with live `current_url` (status probe — does **not** count as activity) |
-| `DELETE /v1/sessions/{id}` | — | `204`. Second `DELETE` of the same id → `404 "Unknown session"` (explicit delete never tombstones) |
+| `DELETE /v1/sessions/{id}` | — | `204`. Retries return `204` while the service remembers the deletion. An unknown ID returns `404`. See [delete semantics](specs/fast-idempotent-delete.md) |
 
 ### Per-session actions — `/v1/sessions/{id}/<verb>`
 
@@ -153,11 +172,17 @@ set `ENV=production`/`staging` on every non-dev deploy (the `Settings` default
 
 ## Tests
 
+Run the fast route and unit tests with the fake engine first. The full
+browser suite requires Chromium and includes requests to example.com.
+
 ```bash
-make test          # pytest -m "not browser" — unit + route tests against a FakeEngine
-make test-browser  # pytest -m browser — launches a real Chromium, hits example.com
+python -m pytest -m "not browser"
+python -m pytest -m browser
 ```
 
-Eval seeds + specs for this service live in the `platform/evals` repo:
-`evals/seeds/pagehub_browser_*.py` (+ `_pagehub_browser_common.py`) and
-`evals/specs/pagehub-browser/*.md`.
+See [browser integration tests](tests/test_browser_integration.py) for working
+examples and [specs](specs/) for the behavior each action should provide.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
